@@ -1,0 +1,248 @@
+name: Sheng restart kernel
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sheng-macos
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      OUT: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: Check recipient
+        env:
+          RECIPIENT: ${{ vars.IMAGE_RECIPIENT }}
+        run: |
+          [[ "$RECIPIENT" == "ssh-ed25519 "* ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 969ce47b8defd26a34d783d0138475bfb14223c5
+          persist-credentials: false
+          submodules: recursive
+          path: device
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/UniXNU
+          ref: 5a73cbf6ca816c790cecbcf58fb1dd63954f6fb7
+          persist-credentials: false
+          submodules: recursive
+          path: UniXNU
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/NativeMetal
+          ref: bb5a94e9436866d5ed7327c5229421c84f547f07
+          persist-credentials: false
+          submodules: false
+          path: NativeMetal
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 39e7a6ea91b80941cdf9e1dafaad7264909c2d06
+          persist-credentials: false
+          submodules: false
+          path: uefi-sheng
+      - name: Stage sources in a short temporary path
+        run: |
+          src="$(mktemp -d /tmp/ux.XXXXXX)"
+          for project in device UniXNU NativeMetal uefi-sheng; do
+            mv "$GITHUB_WORKSPACE/$project" "$src/"
+            ln -s "$src/$project" "$GITHUB_WORKSPACE/$project"
+          done
+          echo "SRC=$src" >> "$GITHUB_ENV"
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install age dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$SRC/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$SRC/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Prepare matching kernel sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd "$SRC/device"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('package/BootReset.c')
+          s=p.read_text()
+          def edit(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b)
+          edit('static int platform_halt_restart(unsigned type) {','''static void clear_normal_restart(void);
+          static int platform_halt_restart(unsigned type) {
+            if (type == kPERestartCPU && platform_reset_available) clear_normal_restart();''')
+          edit('// Writes "bootloader" into the reboot-reason cell and verifies it, without restarting.', '''#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+          static struct reset_maps restart_maps;
+          static int restart_ready;
+          static void clear_normal_restart(void) {
+            if (!__atomic_load_n(&restart_ready, __ATOMIC_ACQUIRE)) return;
+            const struct reset_maps *m = &restart_maps;
+            uint8_t before, after;
+            if (br_read8(m->obs, &m->a, m->f.apid, BR_REBOOT_CELL, &before)) return;
+            if ((before & BR_REBOOT_MASK) != (BR_REBOOT_BOOTLOADER << BR_REBOOT_SHIFT)) return;
+            const uint8_t next = (uint8_t)(before & ~BR_REBOOT_MASK);
+            if (br_write8(m->chn, m->f.apid, BR_REBOOT_CELL, next)) return;
+            if (br_read8(m->obs, &m->a, m->f.apid, BR_REBOOT_CELL, &after) || after != next)
+              IOLog("[power] restart reason readback failed\\n");
+          }
+          #endif
+
+          // Writes "bootloader" into the reboot-reason cell and verifies it, without restarting.''')
+          a='  snprintf(text, cap, "mark: cell'
+          edit(a,'''#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            uint32_t timed = 0;
+            PE_parse_boot_argn("autoreset", &timed, sizeof timed);
+            if (!rc && !timed) {
+              // Retain verified channels for shutdown. No new mappings on the restart path.
+              restart_maps = m;
+              __atomic_store_n(&restart_ready, 1, __ATOMIC_RELEASE);
+              memset(&m, 0, sizeof m);
+            }
+          #endif
+          '''+a)
+          p.write_text(s)
+          PY
+          cd "$SRC/UniXNU"
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          cd "$SRC/device"
+          python3 scripts/extract-files.py --device "$PWD"
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+      - name: Verify and import signed volume metadata
+        env:
+          BINDING: ${{ secrets.RESTART_BINDING }}
+        run: |
+          cd "$SRC/device"
+          python3 - <<'PY'
+          import base64,os,re,struct,json,hashlib,uuid,textwrap
+          from pathlib import Path
+          from types import SimpleNamespace
+          raw=base64.b64decode(os.environ['BINDING'].strip(),validate=True)
+          assert len(raw)==2143
+          key=raw[:395]
+          bundle=raw[395:2107]
+          identity=raw[2107:].decode()
+          assert str(uuid.UUID(identity)).upper()==identity.upper()
+          out=Path(os.environ['SRC'])/os.environ['OUT']
+          config=out/'.config'
+          s,n=re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{identity}"',config.read_text(),flags=re.M)
+          assert n==1
+          config.write_text(s)
+          args=SimpleNamespace(policies=out/'tree/build/verified-root-26C5035r')
+          for name in ('OS','SystemOS','App'):
+              dest=args.policies/name
+              dest.mkdir(parents=True,exist_ok=True)
+              (dest/'verification.json').write_bytes((Path('scripts/policies/macos-27.3-26C5035r')/name/'verification.json').read_bytes())
+          # Use the pinned project's complete bundle verification and import routine.
+          src=Path('scripts/import-root-policies.py').read_text()
+          exec(textwrap.dedent(src[src.index('        magic, version, count, length'):src.index('if __name__')]))
+          PY
+      - name: Build kernel and stage standard payload components
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_PAGE_SIZE: '16384'
+          UNIXNU_GPU_BACKEND: native
+          SHENG_RAM_GB: '12'
+        run: |
+          cd "$SRC/UniXNU"
+          export UNIXNU_UEFI="$SRC/uefi-sheng"
+          ./unixnu build kernel -D ../device --os macos-27
+          PYTHONPATH=scripts python3 - <<'PY'
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu import kernel
+          import os,shutil,subprocess
+          ctx=Context(parser().parse_args(['build','kernel','-D','../device','--os','macos-27']))
+          spec=ctx.board['payload']
+          assert spec['panic_screen'] and not spec.get('entry_probe_reset_delay')
+          dst=ctx.work/'restart/kernel.macho'
+          dst.parent.mkdir(exist_ok=True)
+          shutil.copyfile(ctx.work/'kernel/kernel.macho',dst)
+          env=dict(os.environ,**kernel.version_env({},ctx))
+          args=' '.join([*spec['kernel_args'],*spec.get('install',{}).get('confirm_args',[])])
+          for tool,opts in [('patch-xnu-entry-probe.py',['--panic-screen','--no-reset']),('seal-source-crypto-kernel.py',['--kernel-args',args])]:
+              subprocess.run(['python3',ctx.tree/'scripts'/tool,dst,*opts],cwd=ctx.tree,env=env,check=True)
+          assert b'restart reason readback failed' in dst.read_bytes()
+          PY
+      - name: Encrypt kernel files
+        env:
+          RECIPIENT: ${{ vars.IMAGE_RECIPIENT }}
+        run: |
+          cd "$SRC/$OUT/restart"
+          test -s kernel.macho.crypto-hmac.json
+          tar -cf - kernel.macho kernel.macho.crypto-hmac.json | zstd -T2 -3 | age -r "$RECIPIENT" -o "$RUNNER_TEMP/sheng.tar.zst.age"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sheng-encrypted
+          path: ${{ runner.temp }}/sheng.tar.zst.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
