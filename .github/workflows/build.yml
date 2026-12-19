@@ -123,7 +123,7 @@ jobs:
           done
           [ "$ok" = 1 ]
 
-      - name: Build 12 GB boot image and 210 GiB Data seed
+      - name: Prepare 210 GiB Data seed and verify all three system volumes
         env:
           GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_DATA_GIB: '210'
@@ -132,7 +132,23 @@ jobs:
           export UNIXNU_LAB_PASSWORD="$(openssl rand -hex 16)"
           echo "::add-mask::$UNIXNU_LAB_PASSWORD"
           printf '%s\n' "$UNIXNU_LAB_PASSWORD" > "$RUNNER_TEMP/initial-password.txt"
-          scripts/package.sh --os macos --page-size 16k --ram all --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          cd "$SRC/UniXNU"
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/prepare-macos-install.py
+          for volume in OS SystemOS App; do
+            test -s "$SRC/$OUT/tree/build/verified-root-$volume/hashes.bin"
+          done
+          test -s "$SRC/$OUT/runtime/data.dbr"
+      - name: Build boot images using the verified installation policies
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_DATA_GIB: '210'
+        run: |
+          cd "$SRC/device"
+          export UNIXNU_LAB_PASSWORD="$(cat "$RUNNER_TEMP/initial-password.txt")"
+          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          scripts/package.sh --os macos --page-size 16k --ram all --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --no-deps
       - name: Build matching root image
         run: |
           cd "$SRC/UniXNU"
