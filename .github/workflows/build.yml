@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: UniXNU/UniXNU
-          ref: 0f59c6709de4cab67de1e0dc5e69942ebda2d3d5
+          ref: 5a73cbf6ca816c790cecbcf58fb1dd63954f6fb7
           persist-credentials: false
           submodules: recursive
           path: UniXNU
@@ -51,6 +51,14 @@ jobs:
           persist-credentials: false
           submodules: false
           path: uefi-sheng
+      - name: Stage sources in a short temporary path
+        run: |
+          src="$(mktemp -d /tmp/ux.XXXXXX)"
+          for project in device UniXNU NativeMetal uefi-sheng; do
+            mv "$GITHUB_WORKSPACE/$project" "$src/"
+            ln -s "$src/$project" "$GITHUB_WORKSPACE/$project"
+          done
+          echo "SRC=$src" >> "$GITHUB_ENV"
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -87,8 +95,8 @@ jobs:
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$SRC/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$SRC/NativeMetal" >> "$GITHUB_ENV"
 
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
@@ -116,25 +124,25 @@ jobs:
           [ "$ok" = 1 ]
 
       - name: Build 12 GB boot image and 210 GiB Data seed
-        working-directory: device
         env:
           GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_DATA_GIB: '210'
         run: |
+          cd "$SRC/device"
           export UNIXNU_LAB_PASSWORD="$(openssl rand -hex 16)"
           echo "::add-mask::$UNIXNU_LAB_PASSWORD"
           printf '%s\n' "$UNIXNU_LAB_PASSWORD" > "$RUNNER_TEMP/initial-password.txt"
-          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          scripts/package.sh --os macos --page-size 16k --ram all --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
       - name: Build matching root image
-        working-directory: UniXNU
         run: |
-          tree="$GITHUB_WORKSPACE/$OUT/tree/build"
+          cd "$SRC/UniXNU"
+          tree="$SRC/$OUT/tree/build"
           ./unixnu build userdata --os macos-27 --object "OS.vroot=$tree/verified-root-OS/hashes.bin" --object "SystemOS.vroot=$tree/verified-root-SystemOS/hashes.bin" --object "App.vroot=$tree/verified-root-App/hashes.bin"
       - name: Check sizes and encrypt the installation files
         env:
           RECIPIENT: ${{ vars.IMAGE_RECIPIENT }}
         run: |
-          cd "$OUT"
+          cd "$SRC/$OUT"
           files=(boot/boot-12gb.img userdata/userdata-root.img userdata/userdata-root.json package.manifest.json runtime/data.dbr)
           for f in "${files[@]}"; do test -s "$f" && test ! -L "$f" || exit 1; done
           test "$(stat -f%z boot/boot-12gb.img)" -le 201326592
