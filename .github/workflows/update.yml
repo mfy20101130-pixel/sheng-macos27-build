@@ -248,7 +248,7 @@ jobs:
           dst.parent.mkdir(exist_ok=True)
           shutil.copyfile(ctx.work/'kernel/kernel.macho',dst)
           env=dict(os.environ,**kernel.version_env({},ctx))
-          (dst/'args.txt').write_text(' '.join(spec['kernel_args']))
+          (dst.parent/'args.txt').write_text(' '.join(spec['kernel_args']))
           args=' '.join([*spec['kernel_args'],*spec.get('install',{}).get('confirm_args',[])])
           for tool,opts in [('patch-xnu-entry-probe.py',['--panic-screen','--no-reset']),('seal-source-crypto-kernel.py',['--kernel-args',args])]:
               subprocess.run(['python3',ctx.tree/'scripts'/tool,dst,*opts],cwd=ctx.tree,env=env,check=True)
