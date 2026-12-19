@@ -1,4 +1,4 @@
-name: Build 12GB Sharky menu renderer
+name: Build 12GB Sharky menu with optional local input
 on: workflow_dispatch
 permissions:
   contents: read
@@ -135,6 +135,25 @@ jobs:
           a='    SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);'
           sub('  ZeroMem (&Layout, sizeof (Layout));','''  ZeroMem (&Layout, sizeof (Layout));
             BOOLEAN Glass=UseGop && GlassMatch(Items,ItemCount,DefaultIndex,TimeoutSec,&Fb);
+            if (Glass && DirectPixels != NULL) {
+              EFI_GUID MenuGuid = {0x821e7c65,0x32bc,0x43bd,{0xb3,0xd6,0x96,0x28,0xb0,0x63,0x76,0xb8}};
+              typedef BOOLEAN (EFIAPI *READ_LOCAL_KEY)(EFI_INPUT_KEY *);
+              typedef UINT32 (EFIAPI *SHOW_LOCAL_MENU)(READ_LOCAL_KEY, UINT32, UINT32);
+              typedef struct { UINT64 Version; SHOW_LOCAL_MENU Show; } LOCAL_MENU;
+              LOCAL_MENU *Local = NULL;
+              if (!EFI_ERROR(gBS->LocateProtocol(&MenuGuid,NULL,(VOID **)&Local)) &&
+                  Local != NULL && Local->Version == 0x4C554F36ULL && Local->Show != NULL) {
+                UINT32 Pick = Local->Show(ShengPollKey,DefaultIndex,TimeoutSec);
+                if (Pick < ItemCount) {
+                  Selected = Pick;
+                  goto chosen;
+                }
+                Glass = FALSE;
+              } else if (CompareMem(GL_BASE+240,"LUO6",4)==0) {
+                Glass = FALSE;
+              }
+            }
+
           ''')
           sub(a,'''    if(Glass)Glass=GlassDraw(&Fb,0,0,0,3048,2032) && GlassCards(&Fb,Selected,TimeoutSec);
               if(Glass)Layout.CardsBounds=GlassRect(&Fb,132,1292,736,544);
