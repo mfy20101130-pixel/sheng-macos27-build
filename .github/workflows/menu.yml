@@ -26,16 +26,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends age acpica-tools build-essential uuid-dev python3-pip python3-venv clang lld llvm nasm gcc-aarch64-linux-gnu git mkbootimg mono-devel dosfstools mtools
           iasl -p winuefi/AcpiTables/SSDT_Sheng winuefi/AcpiTables/SSDT_Sheng.asl
+          for f in tjpgd.c tjpgd.h; do
+            curl --retry 3 -fsSL "https://raw.githubusercontent.com/Bodmer/TJpg_Decoder/71bfc2607b6963ee3334ff6f601345c5d2b7a8da/src/$f" -o "$f"
+          done
           cat > skin.inc <<'ENDSKIN'
           // SPDX-License-Identifier: MIT
-          // Fixed size, non-executable local theme data in a dedicated FD region.
-          #define GL_BG 160U
-          #define GL_MENU (GL_BG+2016U*1344U/2)
-          #define GL_STEP (736U*544U/2)
-          #define GL_RING (GL_MENU+3U*GL_STEP)
-          #define GL_STATUS (GL_RING+15U*72U*72U/2)
-          #define GL_FONT (GL_STATUS+856U*112U/2)
-          #define GL_LEN (GL_FONT+13U*22U*40U)
+          // Local JPEG frames: read only from the dedicated theme region.
           #ifndef GL_HOST
           #define GL_BASE ((CONST UINT8 *)(UINTN)0xA71D0000U)
           #endif
@@ -43,7 +39,7 @@ jobs:
             CONST UINT8 *D=GL_BASE;
             if (Count!=3 || Default!=0 || Timeout!=15 || !F->Pixels || F->Stride<F->Width ||
                 !((F->Width==3048 && F->Height==2032)||(F->Width==2032 && F->Height==3048))) return FALSE;
-            if (CompareMem(D,"GLASS203",8)!=0 || Items[0].Action!=SharkyActionEfi ||
+            if (CompareMem(D,"GLASS304",8)!=0 || Items[0].Action!=SharkyActionEfi ||
                 Items[1].Action!=SharkyActionHyperOs || Items[2].Action!=SharkyActionFastboot) return FALSE;
             for(UINT32 I=0;I<3;I++){
               UINT32 J=0;
@@ -64,83 +60,68 @@ jobs:
           STATIC UINT32 *GlassAt(SHARKY_FB *F,UINT32 X,UINT32 Y) {
             return F->Pixels+(F->Width==3048?Y*F->Stride+X:X*F->Stride+2031-Y);
           }
-          STATIC UINT32 GlassColor(UINT32 C) {
-            UINT32 R=(C>>11)&31,G=(C>>5)&63,B=C&31;
-            return (((R<<3)|(R>>2))<<16)|(((G<<2)|(G>>4))<<8)|(B<<3)|(B>>2);
+
+          typedef struct {
+            SHARKY_FB *F;
+            UINT32 X,Y,W,H,Pos,Limit;
+          } GL_DRAW;
+          STATIC UINTN GlassInput(JDEC *J,UINT8 *B,UINTN N){
+            GL_DRAW *R=J->device;
+            if(N>R->Limit-R->Pos)return 0;
+            if(B)CopyMem(B,GL_BASE+R->Pos,N);
+            R->Pos+=(UINT32)N;
+            return N;
           }
-          STATIC UINT32 GlassMix(UINT32 A,UINT32 B) {
-            UINT32 V=0;
-            for(UINT32 I=0;I<24;I+=8)V|=((((A>>I)&255)*2+((B>>I)&255)+1)/3)<<I;
-            return V;
+          STATIC int GlassOutput(JDEC *J,VOID *Pixels,JRECT *Box){
+            GL_DRAW *R=J->device;
+            if(Box->right>=R->W||Box->bottom>=R->H)return 0;
+            UINT8 *P=Pixels;
+            for(UINT32 Y=Box->top;Y<=Box->bottom;Y++)for(UINT32 X=Box->left;X<=Box->right;X++,P+=3)
+              *GlassAt(R->F,X+R->X,Y+R->Y)=SharkyPackHex(R->F->Format,((UINT32)P[0]<<16)|((UINT32)P[1]<<8)|P[2]);
+            return 1;
           }
-          STATIC VOID GlassBlit(SHARKY_FB *F,UINT32 Off,UINT32 X,UINT32 Y,UINT32 W,UINT32 H,BOOLEAN Scale) {
-            CONST UINT8 *D=GL_BASE+Off;
-            for(UINT32 J=0;J<H;J+=4)for(UINT32 I=0;I<W;I+=4,D+=8){
-              UINT32 P[4];
-              P[0]=GlassColor(D[0]+256U*D[1]);P[3]=GlassColor(D[2]+256U*D[3]);
-              P[1]=GlassMix(P[0],P[3]);P[2]=GlassMix(P[3],P[0]);
-              for(UINT32 K=0;K<4;K++)P[K]=SharkyPackHex(F->Format,P[K]);
-              for(UINT32 V=0;V<4;V++)for(UINT32 U=0;U<4;U++){
-                UINT32 C=P[(D[4+V]>>(U*2))&3];
-                if(!Scale){*GlassAt(F,X+I+U,Y+J+V)=C;continue;}
-                UINT32 A=(I+U)*127/84,B=(J+V)*127/84;
-                for(UINT32 T=B;T<(J+V+1)*127/84;T++)
-                  for(UINT32 S=A;S<(I+U+1)*127/84;S++)*GlassAt(F,S,T)=C;
-              }
-            }
+          STATIC BOOLEAN GlassDraw(SHARKY_FB *F,UINT32 Id,UINT32 X,UINT32 Y,UINT32 W,UINT32 H){
+            if(Id>18 || X+W>3048 || Y+H>2032)return FALSE;
+            GL_DRAW R={F,X,Y,W,H,0,0};
+            CopyMem(&R.Pos,GL_BASE+160+4*Id,4);
+            CopyMem(&R.Limit,GL_BASE+164+4*Id,4);
+            if(R.Pos<240 || R.Limit>0x230000 || R.Pos>=R.Limit)return FALSE;
+            JDEC J;
+            ZeroMem(&J,sizeof(J));
+            VOID *Pool=AllocatePool(16384);
+            if(!Pool)return FALSE;
+            BOOLEAN Ok=jd_prepare(&J,GlassInput,Pool,16384,&R)==JDR_OK && J.width==W && J.height==H &&
+                       jd_decomp(&J,GlassOutput,0)==JDR_OK;
+            FreePool(Pool);
+            return Ok;
           }
-          STATIC VOID GlassDigit(SHARKY_FB *F,UINT32 X,UINT32 N) {
-            CONST UINT8 *D=GL_BASE+GL_FONT+N*880;
-            for(UINT32 J=0;J<40;J++)for(UINT32 I=0;I<22;I++){
-              UINT32 A=*D++;
-              if(A){
-                UINT32 *P=GlassAt(F,X+I,129+J),C=0;
-                for(UINT32 K=0;K<24;K+=8)C|=(((((*P>>K)&255)*(255-A)+255*A+127)/255)<<K);
-                *P=C;
-              }
-            }
-          }
-          #ifndef GL_HOST
-          typedef struct { EFI_STATUS (EFIAPI *Read)(VOID *,UINT32 *,UINT32 *,INT32 *); } GL_BAT;
-          STATIC UINT32 GlassBattery(VOID){
-            EFI_GUID Guid={0x840cb643,0x8198,0x428a,{0xa8,0xb3,0xa0,0x72,0xce,0x57,0xcd,0xb9}};
-            GL_BAT *Bat=NULL;
-            UINT32 Soc=101,Cap=0;
-            INT32 Current=0;
-            if(!EFI_ERROR(gBS->LocateProtocol(&Guid,NULL,(VOID **)&Bat)) && Bat && Bat->Read &&
-               !EFI_ERROR(Bat->Read(Bat,&Soc,&Cap,&Current)) && Soc<=100)return Soc;
-            return 101;
-          }
-          STATIC UINT32 GlassMinute(VOID){
-            EFI_TIME Now;
-            if(gRT && !EFI_ERROR(gRT->GetTime(&Now,NULL)) && Now.Year>=2025 && Now.Year<=2099 && Now.Hour<24 && Now.Minute<60)
-              return Now.Hour*60U+Now.Minute;
-            return 1440;
-          }
-          #endif
-          STATIC VOID GlassStatus(SHARKY_FB *F,UINT32 M,UINT32 Soc){
-            GlassBlit(F,GL_STATUS,2072,92,856,112,FALSE);
-            GlassDigit(F,2119,M<1440?M/600:10);GlassDigit(F,2138,M<1440?(M/60)%10:10);
-            GlassDigit(F,2154,11);
-            GlassDigit(F,2170,M<1440?(M%60)/10:10);GlassDigit(F,2189,M<1440?M%10:10);
-            if(Soc==100)GlassDigit(F,2711,1);
-            if(Soc>=10)GlassDigit(F,2730,Soc<=100?(Soc/10)%10:10);
-            GlassDigit(F,2749,Soc<=100?Soc%10:10);GlassDigit(F,2771,12);
-            if(Soc<=100){
-              UINT32 W=(Soc*52+50)/100;
-              for(UINT32 Y=0;Y<23;Y++)for(UINT32 X=0;X<W;X++){
-                UINT32 A=X<W-1-X?X:W-1-X,B=Y<22-Y?Y:22-Y;
-                if(A<5 && B<5 && (5-A)*(5-A)+(5-B)*(5-B)>27)continue;
-                *GlassAt(F,2808+X,137+Y)=SharkyPackHex(F->Format,Soc<=20?0xff524d:0xffffff);
-              }
-            }
-          }
-          STATIC VOID GlassCards(SHARKY_FB *F,UINT32 Sel,UINT32 Sec){
-            GlassBlit(F,GL_MENU+Sel*GL_STEP,132,1292,736,544,FALSE);
-            if(Sec && Sec<=15)GlassBlit(F,GL_RING+(Sec-1)*2592,724,1374,72,72,FALSE);
+          STATIC BOOLEAN GlassCards(SHARKY_FB *F,UINT32 Sel,UINT32 Sec){
+            return Sel<3 && GlassDraw(F,1+Sel,132,1292,736,544) && (!Sec || GlassDraw(F,3+Sec,724,1374,72,72));
           }
           ENDSKIN
           python3 - <<'ENDPY'
+          from pathlib import Path
+          import re
+          c=Path("tjpgd.c").read_text()
+          h=Path("tjpgd.h").read_text()
+          h=h[h.index("#if JD_FASTDECODE"):h.index("#ifdef __cplusplus",h.index("JRESULT jd_decomp"))]
+          c=c.replace('#include "tjpgd.h"',h)
+          for a,b in [('uint8_t','UINT8'),('int16_t','INT16'),('uint16_t','UINT16'),('uint32_t','UINT32'),('int32_t','INT32'),('size_t','UINTN'),('int8_t','INT8')]:
+           c=re.sub(r'\b'+a+r'\b',b,c)
+          c=c.replace('memset(', 'GlFill(')
+          c="""#define JD_FORMAT 0
+          #define JD_FASTDECODE 1
+          #define JD_SZBUF 1024
+          #define JD_USE_SCALE 0
+          #define JD_TBLCLIP 0
+          #define GlFill(p,c,n) SetMem((p),(n),(c))
+          #pragma clang diagnostic push
+          #pragma clang diagnostic ignored "-Wsign-compare"
+          #pragma clang diagnostic ignored "-Wunused-variable"
+          #pragma clang diagnostic ignored "-Wmissing-field-initializers"
+          """ + c + '\n#pragma clang diagnostic pop\n'
+          p=Path('skin.inc')
+          p.write_text(c+p.read_text())
           from pathlib import Path
           import re,textwrap
           p=Path('winuefi/Include/ShengAutoBoot.c')
@@ -154,30 +135,15 @@ jobs:
           a='    SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);'
           sub('  ZeroMem (&Layout, sizeof (Layout));','''  ZeroMem (&Layout, sizeof (Layout));
             BOOLEAN Glass=UseGop && GlassMatch(Items,ItemCount,DefaultIndex,TimeoutSec,&Fb);
-            UINT32 GlTick=0,GlMin=1440,GlSoc=101;''')
-          sub(a,'''    if(Glass) {
-                GlassBlit(&Fb,GL_BG,0,0,2016,1344,TRUE);
-                GlMin=GlassMinute();GlSoc=GlassBattery();
-                GlassStatus(&Fb,GlMin,GlSoc);
-                GlassCards(&Fb,Selected,TimeoutSec);
-                Layout.CardsBounds=GlassRect(&Fb,132,1292,736,544);
-              } else '''+a.strip())
+          ''')
+          sub(a,'''    if(Glass)Glass=GlassDraw(&Fb,0,0,0,3048,2032) && GlassCards(&Fb,Selected,TimeoutSec);
+              if(Glass)Layout.CardsBounds=GlassRect(&Fb,132,1292,736,544);
+              else '''+a.strip())
           sub('SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);','if(Glass){ GlassCards(&Fb,Selected,0); } else { SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U); }')
-          sub('    if (Countdown) {\n      ElapsedSlices++;','''    if(Glass && ++GlTick==20){
-                GlTick=0;
-                UINT32 M=GlassMinute();
-                if(M!=GlMin){
-                  GlMin=M;GlSoc=GlassBattery();GlassStatus(&Fb,M,GlSoc);
-                  SHARKY_RECT R=GlassRect(&Fb,2072,92,856,112);
-                  ShengPresentMenu(Gop,&Fb,DirectPixels,UseBltOnly,&R);
-                }
-              }
-              if (Countdown) {
-                ElapsedSlices++;''')
           sub('      if (UseGop && ((ElapsedSlices & 1U) == 0U)) {','''      if(Glass){
                   if(ElapsedSlices%20==0){
                     SHARKY_RECT R=GlassRect(&Fb,724,1374,72,72);
-                    GlassBlit(&Fb,GL_RING+(14-ElapsedSlices/20)*2592,724,1374,72,72,FALSE);
+                    GlassDraw(&Fb,18-ElapsedSlices/20,724,1374,72,72);
                     ShengPresentMenu(Gop,&Fb,DirectPixels,UseBltOnly,&R);
                   }
                 } else if (UseGop && ((ElapsedSlices & 1U) == 0U)) {''')
