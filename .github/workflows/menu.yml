@@ -1,0 +1,217 @@
+name: Build 12GB Sharky menu renderer
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: SharkyWoA/UEFI-sheng
+          ref: 02cc128d52be1823bf20a4543eb6b820d3444520
+          persist-credentials: false
+          path: winuefi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 39e7a6ea91b80941cdf9e1dafaad7264909c2d06
+          persist-credentials: false
+          path: uefi-src
+          submodules: recursive
+      - name: Prepare renderer and pinned upstream build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age acpica-tools build-essential uuid-dev python3-pip python3-venv clang lld llvm nasm gcc-aarch64-linux-gnu git mkbootimg mono-devel dosfstools mtools
+          iasl -p winuefi/AcpiTables/SSDT_Sheng winuefi/AcpiTables/SSDT_Sheng.asl
+          cat > skin.inc <<'ENDSKIN'
+          // SPDX-License-Identifier: MIT
+          // Fixed size, non-executable local theme data in a dedicated FD region.
+          #define GL_BG 160U
+          #define GL_MENU (GL_BG+2016U*1344U/2)
+          #define GL_STEP (736U*544U/2)
+          #define GL_RING (GL_MENU+3U*GL_STEP)
+          #define GL_STATUS (GL_RING+15U*72U*72U/2)
+          #define GL_FONT (GL_STATUS+856U*112U/2)
+          #define GL_LEN (GL_FONT+13U*22U*40U)
+          #ifndef GL_HOST
+          #define GL_BASE ((CONST UINT8 *)(UINTN)0xA71D0000U)
+          #endif
+          STATIC BOOLEAN GlassMatch(CONST SHARKY_MENU_ITEM *Items, UINT32 Count, UINT32 Default, UINT32 Timeout, SHARKY_FB *F) {
+            CONST UINT8 *D=GL_BASE;
+            if (Count!=3 || Default!=0 || Timeout!=15 || !F->Pixels || F->Stride<F->Width ||
+                !((F->Width==3048 && F->Height==2032)||(F->Width==2032 && F->Height==3048))) return FALSE;
+            if (CompareMem(D,"GLASS203",8)!=0 || Items[0].Action!=SharkyActionEfi ||
+                Items[1].Action!=SharkyActionHyperOs || Items[2].Action!=SharkyActionFastboot) return FALSE;
+            for(UINT32 I=0;I<3;I++){
+              UINT32 J=0;
+              for(;J<48;J++){
+                if((UINT8)Items[I].Label[J]!=D[16+48*I+J])return FALSE;
+                if(!Items[I].Label[J])break;
+              }
+              if(J==48)return FALSE;
+            }
+            return TRUE;
+          }
+          STATIC SHARKY_RECT GlassRect(SHARKY_FB *F,INT32 X,INT32 Y,INT32 W,INT32 H) {
+            SHARKY_RECT R;
+            if(F->Width==3048){R.X=X;R.Y=Y;R.W=W;R.H=H;}
+            else {R.X=2032-Y-H;R.Y=X;R.W=H;R.H=W;}
+            return R;
+          }
+          STATIC UINT32 *GlassAt(SHARKY_FB *F,UINT32 X,UINT32 Y) {
+            return F->Pixels+(F->Width==3048?Y*F->Stride+X:X*F->Stride+2031-Y);
+          }
+          STATIC UINT32 GlassColor(UINT32 C) {
+            UINT32 R=(C>>11)&31,G=(C>>5)&63,B=C&31;
+            return (((R<<3)|(R>>2))<<16)|(((G<<2)|(G>>4))<<8)|(B<<3)|(B>>2);
+          }
+          STATIC UINT32 GlassMix(UINT32 A,UINT32 B) {
+            UINT32 V=0;
+            for(UINT32 I=0;I<24;I+=8)V|=((((A>>I)&255)*2+((B>>I)&255)+1)/3)<<I;
+            return V;
+          }
+          STATIC VOID GlassBlit(SHARKY_FB *F,UINT32 Off,UINT32 X,UINT32 Y,UINT32 W,UINT32 H,BOOLEAN Scale) {
+            CONST UINT8 *D=GL_BASE+Off;
+            for(UINT32 J=0;J<H;J+=4)for(UINT32 I=0;I<W;I+=4,D+=8){
+              UINT32 P[4];
+              P[0]=GlassColor(D[0]+256U*D[1]);P[3]=GlassColor(D[2]+256U*D[3]);
+              P[1]=GlassMix(P[0],P[3]);P[2]=GlassMix(P[3],P[0]);
+              for(UINT32 K=0;K<4;K++)P[K]=SharkyPackHex(F->Format,P[K]);
+              for(UINT32 V=0;V<4;V++)for(UINT32 U=0;U<4;U++){
+                UINT32 C=P[(D[4+V]>>(U*2))&3];
+                if(!Scale){*GlassAt(F,X+I+U,Y+J+V)=C;continue;}
+                UINT32 A=(I+U)*127/84,B=(J+V)*127/84;
+                for(UINT32 T=B;T<(J+V+1)*127/84;T++)
+                  for(UINT32 S=A;S<(I+U+1)*127/84;S++)*GlassAt(F,S,T)=C;
+              }
+            }
+          }
+          STATIC VOID GlassDigit(SHARKY_FB *F,UINT32 X,UINT32 N) {
+            CONST UINT8 *D=GL_BASE+GL_FONT+N*880;
+            for(UINT32 J=0;J<40;J++)for(UINT32 I=0;I<22;I++){
+              UINT32 A=*D++;
+              if(A){
+                UINT32 *P=GlassAt(F,X+I,129+J),C=0;
+                for(UINT32 K=0;K<24;K+=8)C|=(((((*P>>K)&255)*(255-A)+255*A+127)/255)<<K);
+                *P=C;
+              }
+            }
+          }
+          #ifndef GL_HOST
+          typedef struct { EFI_STATUS (EFIAPI *Read)(VOID *,UINT32 *,UINT32 *,INT32 *); } GL_BAT;
+          STATIC UINT32 GlassBattery(VOID){
+            EFI_GUID Guid={0x840cb643,0x8198,0x428a,{0xa8,0xb3,0xa0,0x72,0xce,0x57,0xcd,0xb9}};
+            GL_BAT *Bat=NULL;
+            UINT32 Soc=101,Cap=0;
+            INT32 Current=0;
+            if(!EFI_ERROR(gBS->LocateProtocol(&Guid,NULL,(VOID **)&Bat)) && Bat && Bat->Read &&
+               !EFI_ERROR(Bat->Read(Bat,&Soc,&Cap,&Current)) && Soc<=100)return Soc;
+            return 101;
+          }
+          STATIC UINT32 GlassMinute(VOID){
+            EFI_TIME Now;
+            if(gRT && !EFI_ERROR(gRT->GetTime(&Now,NULL)) && Now.Year>=2025 && Now.Year<=2099 && Now.Hour<24 && Now.Minute<60)
+              return Now.Hour*60U+Now.Minute;
+            return 1440;
+          }
+          #endif
+          STATIC VOID GlassStatus(SHARKY_FB *F,UINT32 M,UINT32 Soc){
+            GlassBlit(F,GL_STATUS,2072,92,856,112,FALSE);
+            GlassDigit(F,2119,M<1440?M/600:10);GlassDigit(F,2138,M<1440?(M/60)%10:10);
+            GlassDigit(F,2154,11);
+            GlassDigit(F,2170,M<1440?(M%60)/10:10);GlassDigit(F,2189,M<1440?M%10:10);
+            if(Soc==100)GlassDigit(F,2711,1);
+            if(Soc>=10)GlassDigit(F,2730,Soc<=100?(Soc/10)%10:10);
+            GlassDigit(F,2749,Soc<=100?Soc%10:10);GlassDigit(F,2771,12);
+            if(Soc<=100){
+              UINT32 W=(Soc*52+50)/100;
+              for(UINT32 Y=0;Y<23;Y++)for(UINT32 X=0;X<W;X++){
+                UINT32 A=X<W-1-X?X:W-1-X,B=Y<22-Y?Y:22-Y;
+                if(A<5 && B<5 && (5-A)*(5-A)+(5-B)*(5-B)>27)continue;
+                *GlassAt(F,2808+X,137+Y)=SharkyPackHex(F->Format,Soc<=20?0xff524d:0xffffff);
+              }
+            }
+          }
+          STATIC VOID GlassCards(SHARKY_FB *F,UINT32 Sel,UINT32 Sec){
+            GlassBlit(F,GL_MENU+Sel*GL_STEP,132,1292,736,544,FALSE);
+            if(Sec && Sec<=15)GlassBlit(F,GL_RING+(Sec-1)*2592,724,1374,72,72,FALSE);
+          }
+          ENDSKIN
+          python3 - <<'ENDPY'
+          from pathlib import Path
+          import re,textwrap
+          p=Path('winuefi/Include/ShengAutoBoot.c')
+          s=p.read_text()
+          def sub(a,b):
+           global s
+           assert s.count(a)==1,a
+           s=s.replace(a,b)
+          a='/* Full-screen GOP Sharky Boot Menu using dynamic Inter ASCII labels. */'
+          sub(a,Path('skin.inc').read_text()+'\n'+a)
+          a='    SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);'
+          sub('  ZeroMem (&Layout, sizeof (Layout));','''  ZeroMem (&Layout, sizeof (Layout));
+            BOOLEAN Glass=UseGop && GlassMatch(Items,ItemCount,DefaultIndex,TimeoutSec,&Fb);
+            UINT32 GlTick=0,GlMin=1440,GlSoc=101;''')
+          sub(a,'''    if(Glass) {
+                GlassBlit(&Fb,GL_BG,0,0,2016,1344,TRUE);
+                GlMin=GlassMinute();GlSoc=GlassBattery();
+                GlassStatus(&Fb,GlMin,GlSoc);
+                GlassCards(&Fb,Selected,TimeoutSec);
+                Layout.CardsBounds=GlassRect(&Fb,132,1292,736,544);
+              } else '''+a.strip())
+          sub('SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);','if(Glass){ GlassCards(&Fb,Selected,0); } else { SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U); }')
+          sub('    if (Countdown) {\n      ElapsedSlices++;','''    if(Glass && ++GlTick==20){
+                GlTick=0;
+                UINT32 M=GlassMinute();
+                if(M!=GlMin){
+                  GlMin=M;GlSoc=GlassBattery();GlassStatus(&Fb,M,GlSoc);
+                  SHARKY_RECT R=GlassRect(&Fb,2072,92,856,112);
+                  ShengPresentMenu(Gop,&Fb,DirectPixels,UseBltOnly,&R);
+                }
+              }
+              if (Countdown) {
+                ElapsedSlices++;''')
+          sub('      if (UseGop && ((ElapsedSlices & 1U) == 0U)) {','''      if(Glass){
+                  if(ElapsedSlices%20==0){
+                    SHARKY_RECT R=GlassRect(&Fb,724,1374,72,72);
+                    GlassBlit(&Fb,GL_RING+(14-ElapsedSlices/20)*2592,724,1374,72,72,FALSE);
+                    ShengPresentMenu(Gop,&Fb,DirectPixels,UseBltOnly,&R);
+                  }
+                } else if (UseGop && ((ElapsedSlices & 1U) == 0U)) {''')
+          p.write_text(s)
+          ci=Path('winuefi/.github/workflows/ci.yml').read_text()
+          m=re.search(r"python3 - << 'PY'\n(.*?)\n          PY",ci,re.S)
+          exec(textwrap.dedent(m.group(1)),{})
+          pkg=Path('uefi-src/Platforms/Xiaomi/shengPkg')
+          p=pkg/'Library/MemoryMapLib/MemoryMapLib.c'
+          p.write_text('#define SHENG_12GB_MEMORY_MAP 1\n'+p.read_text())
+          p=pkg/'sheng.fdf'
+          s=p.read_text()
+          sub('0x00000000|$(FD_SIZE)','0x00000000|0x000D0000')
+          sub('FV = FVMAIN_COMPACT','FV = FVMAIN_COMPACT\n\n0x000D0000|0x00230000\nFILE = shengPkg/skin.bin')
+          (pkg/'skin.bin').write_bytes(b'LOCAL203'+bytes(0x230000-8))
+          p.write_text(s)
+          ENDPY
+      - name: Compile for 12GB
+        run: |
+          cd uefi-src
+          pip3 install --break-system-packages -r pip-requirements.txt
+          export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+          python3 ./build_uefi.py -d sheng -r DEBUG
+      - name: Encrypt blank firmware
+        env:
+          RECIPIENT: ${{ vars.IMAGE_RECIPIENT }}
+        run: |
+          fd=$(find uefi-src/Build/shengPkg -name '*.fd' | head -n1)
+          test "$(stat -c%s "$fd")" = 3145728
+          test "$(dd if="$fd" bs=1 skip=851968 count=8 status=none)" = LOCAL203
+          age -r "$RECIPIENT" -o "$RUNNER_TEMP/menu.fd.age" "$fd"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: encrypted-menu
+          path: ${{ runner.temp }}/menu.fd.age
+          retention-days: 1
+          if-no-files-found: error
