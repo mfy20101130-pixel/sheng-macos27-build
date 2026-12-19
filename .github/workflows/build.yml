@@ -1,0 +1,151 @@
+name: Build sheng macOS 27
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sheng-macos
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      OUT: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: Check recipient
+        env:
+          RECIPIENT: ${{ vars.IMAGE_RECIPIENT }}
+        run: |
+          [[ "$RECIPIENT" == "ssh-ed25519 "* ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 969ce47b8defd26a34d783d0138475bfb14223c5
+          persist-credentials: false
+          submodules: recursive
+          path: device
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0f59c6709de4cab67de1e0dc5e69942ebda2d3d5
+          persist-credentials: false
+          submodules: recursive
+          path: UniXNU
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/NativeMetal
+          ref: bb5a94e9436866d5ed7327c5229421c84f547f07
+          persist-credentials: false
+          submodules: false
+          path: NativeMetal
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 39e7a6ea91b80941cdf9e1dafaad7264909c2d06
+          persist-credentials: false
+          submodules: false
+          path: uefi-sheng
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install age dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Build 12 GB boot image and 210 GiB Data seed
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_DATA_GIB: '210'
+        run: |
+          export UNIXNU_LAB_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          printf '%s\n' "$UNIXNU_LAB_PASSWORD" > "$RUNNER_TEMP/initial-password.txt"
+          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+      - name: Build matching root image
+        working-directory: UniXNU
+        run: |
+          tree="$GITHUB_WORKSPACE/$OUT/tree/build"
+          ./unixnu build userdata --os macos-27 --object "OS.vroot=$tree/verified-root-OS/hashes.bin" --object "SystemOS.vroot=$tree/verified-root-SystemOS/hashes.bin" --object "App.vroot=$tree/verified-root-App/hashes.bin"
+      - name: Check sizes and encrypt the installation files
+        env:
+          RECIPIENT: ${{ vars.IMAGE_RECIPIENT }}
+        run: |
+          cd "$OUT"
+          files=(boot/boot-12gb.img userdata/userdata-root.img userdata/userdata-root.json package.manifest.json runtime/data.dbr)
+          for f in "${files[@]}"; do test -s "$f" && test ! -L "$f" || exit 1; done
+          test "$(stat -f%z boot/boot-12gb.img)" -le 201326592
+          test "$(stat -f%z userdata/userdata-root.img)" -lt $((23*1024*1024*1024))
+          cp "$RUNNER_TEMP/initial-password.txt" .
+          shasum -a 256 "${files[@]}" > SHA256SUMS
+          tar -cf - "${files[@]}" initial-password.txt SHA256SUMS | zstd -T2 -3 | age -r "$RECIPIENT" -o "$RUNNER_TEMP/sheng.tar.zst.age"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sheng-encrypted
+          path: ${{ runner.temp }}/sheng.tar.zst.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
